@@ -1,0 +1,34 @@
+# R environment
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+.Renviron
+
+# renv library (dependencies are tracked in renv.lock, not committed as binaries)
+renv/library/
+renv/staging/
+renv/sandbox/
+renv/cellar/
+renv/local/
+renv/python/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Output files (rendered, not source — regenerate from Rmd)
+output/*.pdf
+output/*.html
+
+# Keep the original course report
+!report/MA641_Final_ProjectReport.pdf
+
+# Shiny deployment
+rsconnect/
+
+# Temporary files
+*~
+*.swp
+*.swo
+dashboard/data/

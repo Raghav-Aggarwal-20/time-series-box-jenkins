@@ -1,0 +1,2 @@
+Rendered HTML and PDF outputs go here.
+Run `Rscript render_all.R` from the project root to generate.

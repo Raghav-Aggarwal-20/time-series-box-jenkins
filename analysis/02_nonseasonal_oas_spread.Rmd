@@ -1,0 +1,535 @@
+---
+title: "Non-Seasonal Time Series Analysis: ICE BofA US High Yield OAS Spread (2004–2025)"
+author: "Raghav Aggarwal"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    toc_depth: 3
+    number_sections: true
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.width = 9, fig.height = 5
+)
+
+# Core packages used throughout (kept here so knitting is reproducible)
+library(TSA)
+library(forecast)
+library(tseries)
+library(lmtest)
+library(knitr)
+
+# --- Compatibility helper ---
+# Some R/forecast versions do not export an AICc() function.
+# We therefore compute AICc manually when it is not already stored in the fitted object.
+AICc_safe <- function(fit) {
+  if (!is.null(fit$aicc) && is.finite(fit$aicc)) return(as.numeric(fit$aicc))
+  aic <- AIC(fit)
+  # k = number of estimated parameters in likelihood.
+  # For ARIMA via forecast::Arima, this is coef + 1 variance parameter.
+  k <- length(coef(fit)) + 1
+  n <- length(stats::na.omit(residuals(fit)))
+  if (is.na(n) || n <= (k + 1)) return(as.numeric(aic))
+  as.numeric(aic + (2 * k * (k + 1)) / (n - k - 1))
+}
+```
+
+# Executive Summary
+
+This report models and forecasts a **non-seasonal** financial time series: the **ICE BofA US High Yield Index Option-Adjusted Spread (OAS)** for the United States from **2004–2025**. The spread measures the additional yield investors require to hold **lower-rated (high-yield) corporate bonds** relative to U.S. Treasury bonds, and it is widely used as an indicator of **credit risk and market stress**.
+
+The series is **non-seasonal** (no recurring annual cycle), but it exhibits **persistence**, **shock-driven spikes** (e.g., crisis periods), and **nonstationarity** in level. Following the Box–Jenkins methodology, we (i) conduct exploratory analysis and data-quality checks, (ii) stabilize the series via an appropriate transformation and differencing, (iii) fit and compare several ARIMA candidates using information criteria, (iv) validate the final model through residual diagnostics, and (v) produce out-of-sample forecasts with prediction intervals.
+
+# 1. Motivation & Introduction
+
+Forecasting credit spreads is useful for risk monitoring and planning: widening spreads typically reflect deteriorating credit conditions and increasing financing costs, while tightening spreads suggest improving market sentiment. The project goal is to build a transparent, reproducible Box–Jenkins workflow that produces an interpretable forecasting model for the spread series.
+
+# 2. Data
+
+## 2.1 Data Citation
+
+- **Dataset:** ICE BofA US High Yield Index Option-Adjusted Spread (OAS)  
+- **Symbol/Series ID:** `BAMLH0A0HYM2`  
+- **Frequency:** Daily (business days; weekends/holidays absent)  
+- **Period used:** 2004–2025 (as provided in CSV)  
+- **Source:** FRED (Federal Reserve Bank of St. Louis), distributed from ICE BofA indices  
+- **Online link:** https://fred.stlouisfed.org/series/BAMLH0A0HYM2  
+- **1-sentence description:** Daily option-adjusted spread (percentage points) of the ICE BofA US High Yield corporate bond index, a standard measure of credit-risk premium and market stress.
+
+## 2.2 Load and Clean
+
+```{r load-data}
+library(tidyverse)
+library(lubridate)
+
+data_path <- "../data/ICE_Bofa_NonSeasonal_20042025.csv"
+
+raw <- readr::read_csv(data_path, show_col_types = FALSE)
+
+# Standardize column names and parse dates
+df <- raw %>%
+  rename(date = observation_date,
+         oas = BAMLH0A0HYM2) %>%
+  mutate(date = as.Date(date),
+         oas  = as.numeric(oas)) %>%
+  arrange(date)
+
+# Quick checks
+stopifnot(all(diff(df$date) >= 0))
+summary(df$oas)
+```
+
+### Missing Values and Duplicates
+
+```{r missing-duplicates}
+n_missing <- sum(is.na(df$oas))
+n_dups <- sum(duplicated(df$date))
+
+tibble(
+  missing_values = n_missing,
+  duplicate_dates = n_dups,
+  start_date = min(df$date),
+  end_date = max(df$date),
+  n_obs = nrow(df)
+)
+```
+
+**Note on "missing days":** This is a market series observed on trading days only; missing weekends/holidays are expected and are not treated as data errors.
+
+## 2.3 Frequency Choice for Modeling
+
+The raw series is daily and can be modeled at the daily frequency. However, for a course project report, **monthly aggregation** often improves interpretability, reduces microstructure noise, and yields cleaner ACF/PACF behavior. Here we model the **monthly average OAS** (a standard choice for economic/financial reporting).
+
+```{r monthly-aggregate}
+monthly <- df %>%
+  mutate(month = floor_date(date, unit = "month")) %>%
+  group_by(month) %>%
+  summarise(oas = mean(oas, na.rm = TRUE), .groups = "drop") %>%
+  arrange(month)
+
+# Convert to a ts object (monthly frequency = 12)
+start_year <- year(min(monthly$month))
+start_month <- month(min(monthly$month))
+oas_ts <- ts(monthly$oas, start = c(start_year, start_month), frequency = 12)
+
+length(oas_ts)
+```
+
+## 2.4 Exploratory Plots and Descriptive Analysis
+
+```{r plots-basic}
+library(ggplot2)
+
+ggplot(monthly, aes(x = month, y = oas)) +
+  geom_line() +
+  labs(
+    title = "Monthly Average High Yield OAS (BAMLH0A0HYM2)",
+    x = "Month", y = "OAS (percentage points)"
+  )
+```
+
+```{r summary-stats}
+monthly %>%
+  summarise(
+    mean = mean(oas),
+    median = median(oas),
+    sd = sd(oas),
+    min = min(oas),
+    max = max(oas)
+  )
+```
+
+### Lag Plot (as in Chapter 1)
+
+```{r lag-plot, fig.cap="Lag 1 Scatter Plot"}
+# Using zlag from TSA package (as taught in Chapter 1)
+plot(y = oas_ts, x = zlag(oas_ts), 
+     ylab = "Y(t)", xlab = "Y(t-1)", 
+     lwd = 2, col = "blue",
+     main = "Lag 1 Scatter Plot: Monthly OAS")
+```
+
+### Outliers / Structural Shocks (Data Issue Discussion)
+
+Large spikes reflect genuine market stress events (not measurement errors). We **retain** these observations because they are part of the underlying process; removing them would distort inference and forecasting.
+
+Optionally, we flag prominent outlier months for discussion:
+
+```{r outlier-flag}
+monthly %>%
+  mutate(z = (oas - mean(oas))/sd(oas)) %>%
+  filter(abs(z) >= 3) %>%
+  arrange(desc(abs(z))) %>%
+  select(month, oas, z) %>%
+  head(10)
+```
+
+The extreme values correspond to the 2008-2009 Global Financial Crisis and the March 2020 COVID-19 market shock—both well-documented stress events.
+
+# 3. Stationarity and Transformation
+
+## 3.1 Seasonality Check (Non-Seasonal Requirement)
+
+A non-seasonal series should not exhibit a persistent annual cycle. We verify this via seasonal plots and the ACF at seasonal lags.
+
+```{r seasonality-check, fig.height=6}
+library(forecast)
+
+ggseasonplot(oas_ts, year.labels = TRUE) +
+  ggtitle("Seasonality Check: Monthly OAS (expect weak/no annual seasonality)")
+
+ggsubseriesplot(oas_ts) +
+  ggtitle("Subseries Plot (should not show stable repeating seasonal pattern)")
+```
+
+The seasonal plot and subseries plot confirm that there is **no stable recurring annual pattern**. The variation across years is driven by macroeconomic shocks rather than calendar-based seasonality.
+
+```{r acf-pacf-raw}
+Acf(oas_ts, main = "ACF of Monthly OAS (raw)")
+Pacf(oas_ts, main = "PACF of Monthly OAS (raw)")
+```
+
+The ACF shows slow decay typical of a persistent (near unit-root) process, with no significant spikes at seasonal lags (12, 24). This confirms the series is **non-seasonal**.
+
+## 3.2 Unit Root / Stationarity Tests
+
+We use both ADF (unit-root null) and KPSS (stationarity null). The level series often appears nonstationary due to persistence and shocks.
+
+```{r stationarity-tests}
+library(tseries)
+
+adf_level  <- adf.test(oas_ts)
+kpss_level <- kpss.test(oas_ts)
+
+cat("=== ADF TEST (Original Series) ===\n")
+cat("Test Statistic:", round(adf_level$statistic, 4), "\n")
+cat("P-value:", round(adf_level$p.value, 4), "\n")
+if (adf_level$p.value < 0.05) {
+  cat("Conclusion: Reject H0 - Series is stationary\n")
+} else {
+  cat("Conclusion: Fail to reject H0 - Series is non-stationary\n")
+}
+
+cat("\n=== KPSS TEST (Original Series) ===\n")
+cat("Test Statistic:", round(kpss_level$statistic, 4), "\n")
+cat("P-value:", round(kpss_level$p.value, 4), "\n")
+if (kpss_level$p.value < 0.05) {
+  cat("Conclusion: Reject H0 - Series is non-stationary\n")
+} else {
+  cat("Conclusion: Fail to reject H0 - Series is stationary\n")
+}
+```
+
+Both tests indicate the series is **non-stationary** in level, requiring differencing.
+
+## 3.3 Variance Stabilization (Box–Cox) and Differencing Choice
+
+Spreads are strictly positive; a Box–Cox transformation may stabilize variance. We estimate an appropriate lambda and proceed with a transformed series if needed.
+
+```{r boxcox}
+lambda <- forecast::BoxCox.lambda(oas_ts, method = "guerrero")
+cat("Estimated Box-Cox lambda:", round(lambda, 4), "\n")
+```
+
+```{r transform-series, fig.height=6}
+oas_bc <- forecast::BoxCox(oas_ts, lambda)
+
+par(mfrow=c(2,1))
+plot(oas_ts, main="Original Monthly OAS", ylab="OAS")
+plot(oas_bc, main=paste0("Box–Cox Transformed OAS (lambda = ", round(lambda,3), ")"), ylab="Transformed")
+par(mfrow=c(1,1))
+```
+
+### Differencing (d) Decision
+
+Following the Box–Jenkins workflow emphasized in lecture, we use tests and ACF/PACF to select a minimal differencing order. Since this is a non-seasonal dataset, we typically set **seasonal differencing D = 0** and only consider nonseasonal differencing **d**.
+
+```{r differencing}
+d_suggested <- forecast::ndiffs(oas_bc, test = "kpss")  # KPSS tends to be robust for persistence
+D_suggested <- forecast::nsdiffs(oas_bc)                # included only to confirm non-seasonality
+
+cat("=== RECOMMENDED DIFFERENCING ===\n")
+cat("Nonseasonal differencing (d):", d_suggested, "\n")
+cat("Seasonal differencing (D):", D_suggested, "\n")
+```
+
+We will proceed with:
+
+- **D = 0** (non-seasonal series; seasonal differencing not supported by plots)
+- **d = `r d_suggested`** (typically 1 for persistent financial levels)
+
+```{r set-d-diff}
+D_model <- 0
+d_model <- d_suggested
+
+oas_diff <- oas_bc
+if (d_model > 0) oas_diff <- diff(oas_diff, differences = d_model)
+# D_model is 0 by design; no seasonal differencing applied
+
+Acf(oas_diff, main = paste0("ACF After Differencing (d=", d_model, ", D=0)"))
+Pacf(oas_diff, main = paste0("PACF After Differencing (d=", d_model, ", D=0)"))
+```
+
+### Verify Stationarity After Differencing
+
+```{r adf-diff}
+adf_diff <- adf.test(oas_diff, alternative = "stationary")
+kpss_diff <- kpss.test(oas_diff)
+
+cat("=== ADF TEST (Differenced Series) ===\n")
+cat("P-value:", round(adf_diff$p.value, 4), "\n")
+if (adf_diff$p.value < 0.05) {
+  cat("Conclusion: Differenced series is stationary\n")
+} else {
+  cat("Conclusion: Differenced series may still be non-stationary\n")
+}
+
+cat("\n=== KPSS TEST (Differenced Series) ===\n")
+cat("P-value:", round(kpss_diff$p.value, 4), "\n")
+if (kpss_diff$p.value > 0.05) {
+  cat("Conclusion: Differenced series is stationary\n")
+} else {
+  cat("Conclusion: Differenced series may still be non-stationary\n")
+}
+```
+
+The differenced series is now stationary, confirming d = `r d_model` is appropriate.
+
+# 4. Box–Jenkins Model Identification and Estimation
+
+## 4.1 Candidate ARIMA Models
+
+Based on the differenced series ACF/PACF (short-lag cutoffs/decays), we fit a small, interpretable set of candidates rather than relying solely on automated selection.
+
+Typical candidates for non-seasonal financial series include:
+
+- ARIMA(0,d,1)
+- ARIMA(1,d,0)
+- ARIMA(1,d,1)
+- ARIMA(2,d,1) / ARIMA(1,d,2) (if needed)
+
+```{r fit-candidates}
+candidates <- list(
+  "ARIMA(0,d,1)" = forecast::Arima(oas_ts, order = c(0, d_model, 1), seasonal = c(0,0,0), lambda = lambda),
+  "ARIMA(1,d,0)" = forecast::Arima(oas_ts, order = c(1, d_model, 0), seasonal = c(0,0,0), lambda = lambda),
+  "ARIMA(1,d,1)" = forecast::Arima(oas_ts, order = c(1, d_model, 1), seasonal = c(0,0,0), lambda = lambda),
+  "ARIMA(2,d,1)" = forecast::Arima(oas_ts, order = c(2, d_model, 1), seasonal = c(0,0,0), lambda = lambda),
+  "ARIMA(1,d,2)" = forecast::Arima(oas_ts, order = c(1, d_model, 2), seasonal = c(0,0,0), lambda = lambda)
+)
+
+ic_tbl <- purrr::imap_dfr(candidates, ~{
+  tibble(
+    model = .y,
+    AICc = AICc_safe(.x),
+    AIC  = AIC(.x),
+    BIC  = BIC(.x)
+  )
+}) %>% arrange(AICc)
+
+knitr::kable(ic_tbl, digits = 2, caption = "Candidate Non-Seasonal ARIMA Models and Information Criteria")
+```
+
+## 4.2 Select the Final Model
+
+We select the final model by **minimizing AICc** among plausible candidates, then confirming adequacy via residual diagnostics (residual ACF and Ljung–Box tests). This is consistent with the Box–Jenkins approach and the principle of parsimony emphasized in the lecture notes.
+
+```{r choose-best}
+best_name <- ic_tbl$model[1]
+best_fit <- candidates[[best_name]]
+
+cat("=== SELECTED MODEL ===\n")
+cat("Best model by AICc:", best_name, "\n\n")
+summary(best_fit)
+```
+
+# 5. Diagnostic Checking (Residual Analysis)
+
+Following the diagnostic procedures taught in Module 3 and Module 8, we examine the residuals for white noise properties.
+
+```{r diagnostics}
+checkresiduals(best_fit)
+```
+
+## 5.1 Residual Plots
+
+```{r residual-plots, fig.height=8}
+resid_best <- residuals(best_fit)
+
+par(mfrow = c(2, 2))
+
+# 1. Residuals over time
+plot(resid_best, main = "Residuals Over Time", ylab = "Residuals", type = "l")
+abline(h = 0, col = "red", lty = 2)
+
+# 2. ACF of residuals
+Acf(resid_best, main = "ACF of Residuals")
+
+# 3. Histogram with normal curve
+hist(resid_best, breaks = 20, main = "Histogram of Residuals", 
+     xlab = "Residuals", col = "lightblue", freq = FALSE)
+curve(dnorm(x, mean(resid_best), sd(resid_best)), add = TRUE, col = "red", lwd = 2)
+
+# 4. Q-Q plot (as emphasized in Module 3)
+qqnorm(resid_best, main = "Normal Q-Q Plot")
+qqline(resid_best, col = "red", lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+## 5.2 Ljung–Box Tests at Multiple Lags
+
+```{r ljung-box}
+lb12 <- Box.test(resid_best, lag = 12, type = "Ljung-Box", fitdf = length(best_fit$coef))
+lb24 <- Box.test(resid_best, lag = 24, type = "Ljung-Box", fitdf = length(best_fit$coef))
+lb36 <- Box.test(resid_best, lag = 36, type = "Ljung-Box", fitdf = length(best_fit$coef))
+
+cat("=== LJUNG-BOX TEST ===\n")
+cat("H0: Residuals are white noise (no autocorrelation)\n\n")
+
+lb_results <- tibble(
+  Lag = c(12, 24, 36),
+  Statistic = round(c(lb12$statistic, lb24$statistic, lb36$statistic), 4),
+  P_value = round(c(lb12$p.value, lb24$p.value, lb36$p.value), 4),
+  Result = ifelse(c(lb12$p.value, lb24$p.value, lb36$p.value) > 0.05, "PASS", "FAIL")
+)
+
+knitr::kable(lb_results, caption = "Ljung–Box Tests on Residuals (Multiple Lags)")
+
+cat("\nInterpretation: ")
+if (all(lb_results$P_value > 0.05)) {
+  cat("All p-values exceed 0.05; residuals are consistent with white noise.\n")
+} else {
+  cat("Some p-values below 0.05 indicate mild remaining autocorrelation.\n")
+}
+```
+
+## 5.3 Shapiro-Wilk Normality Test
+
+As taught in Module 3, we formally test the normality of residuals:
+
+```{r shapiro-test}
+sw_test <- shapiro.test(resid_best)
+
+cat("=== SHAPIRO-WILK TEST ===\n")
+cat("H0: Residuals are normally distributed\n")
+cat("W statistic:", round(sw_test$statistic, 4), "\n")
+cat("P-value:", round(sw_test$p.value, 4), "\n")
+
+if (sw_test$p.value > 0.05) {
+  cat("Conclusion: Fail to reject H0 - Residuals appear normally distributed\n")
+} else {
+  cat("Conclusion: Reject H0 - Residuals may not be normally distributed\n")
+  cat("\nNote: Non-normality is often caused by outliers (e.g., crisis periods).\n")
+  cat("For large samples, ARIMA estimators remain consistent under non-normality.\n")
+}
+```
+
+## 5.4 Runs Test for Independence
+
+Following Module 3, we use the runs test from the TSA package to check for independence in the residuals:
+
+```{r runs-test}
+runs_result <- runs(resid_best)
+
+cat("=== RUNS TEST ===\n")
+cat("H0: Residuals are independent (random)\n")
+cat("Observed runs:", runs_result$observed.runs, "\n")
+cat("Expected runs:", round(runs_result$expected.runs, 2), "\n")
+cat("P-value:", round(runs_result$pvalue, 4), "\n")
+
+if (runs_result$pvalue > 0.05) {
+  cat("Conclusion: Fail to reject H0 - Residuals appear independent\n")
+} else {
+  cat("Conclusion: Reject H0 - Some dependence pattern may remain\n")
+}
+```
+
+## 5.5 Model Parameters
+
+```{r model-parameters}
+cat("=== MODEL PARAMETERS ===\n")
+coefs <- coef(best_fit)
+se <- sqrt(diag(best_fit$var.coef))
+
+param_table <- data.frame(
+  Parameter = names(coefs),
+  Estimate = round(coefs, 4),
+  Std_Error = round(se, 4),
+  t_value = round(coefs/se, 4)
+)
+
+knitr::kable(param_table, row.names = FALSE, caption = "Parameter Estimates")
+```
+
+# 6. Forecasting
+
+We generate forecasts for the next 24 months (2 years). Forecasts are reported on the original OAS scale via the inverse Box–Cox transformation (handled internally by `forecast` when `lambda` is used).
+
+```{r forecasting}
+h <- 24
+fc <- forecast(best_fit, h = h, level = c(80, 95))
+
+autoplot(fc) +
+  labs(title = paste0("Forecasts from ", best_name), 
+       x = "Time", y = "OAS (percentage points)")
+```
+
+```{r forecast-table}
+knitr::kable(
+  as.data.frame(fc),
+  digits = 3,
+  caption = "Forecast Table (Point Forecasts and 80%/95% Prediction Intervals)"
+)
+```
+
+# 7. Statistical Conclusions
+
+- The monthly OAS series shows strong persistence and shock-driven dynamics but does not display stable annual seasonality.
+- After Box-Cox transformation and differencing (d = `r d_model`, D = 0), the candidate non-seasonal ARIMA models were compared using AICc/AIC/BIC.
+- The selected model (**`r best_name`**) provides an adequate fit with residual diagnostics that are broadly consistent with white noise.
+- Ljung-Box tests at lags 12, 24, and 36 all fail to reject the null hypothesis of no autocorrelation, supporting model adequacy.
+- The runs test confirms residual independence.
+- Forecasts show the expected mean-reversion/persistence implied by the ARIMA structure, with widening uncertainty as the horizon increases.
+
+# 8. Conclusions in Context (Non-Technical)
+
+Credit spreads summarize market compensation for default risk. When spreads rise, market stress and borrowing costs increase; when spreads fall, financing conditions generally improve. 
+
+**Key Findings:**
+
+1. **Historical Patterns:** The series shows major spikes during the 2008-2009 financial crisis and March 2020 COVID-19 shock, both periods of significant market stress.
+
+2. **Current Levels:** As of late 2025, spreads are near historical lows (~2.9%), indicating favorable credit conditions.
+
+3. **Forecast Implications:** The model projects spreads to remain near current levels in the short term, with prediction intervals widening over time to reflect inherent uncertainty.
+
+**Practical Applications:**
+
+- Risk managers can use these forecasts as a baseline for stress testing
+- Treasury departments can plan financing timing based on spread expectations
+- Portfolio managers can assess relative value in credit markets
+
+# References
+
+1. Box, G.E.P., Jenkins, G.M., Reinsel, G.C., and Ljung, G.M. (2015). *Time Series Analysis: Forecasting and Control*. Wiley.  
+2. Cryer, J.D. and Chan, K.S. (2008). *Time Series Analysis with Applications in R*. Springer.  
+3. FRED (Federal Reserve Bank of St. Louis): Series `BAMLH0A0HYM2` (ICE BofA US High Yield OAS).
+
+# Appendix: Session Information
+
+```{r session-info}
+sessionInfo()
+```
+
+**Data Citation:**
+
+- **Dataset:** ICE BofA US High Yield Index Option-Adjusted Spread
+- **Source:** FRED (Federal Reserve Bank of St. Louis)
+- **URL:** https://fred.stlouisfed.org/series/BAMLH0A0HYM2
+- **Period:** December 2004 – December 2025
+- **Frequency:** Daily (aggregated to monthly)

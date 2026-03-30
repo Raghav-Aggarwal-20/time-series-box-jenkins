@@ -1,0 +1,490 @@
+---
+title: "Forecast Accuracy & Model Benchmarking"
+subtitle: "Train/Test Backtesting with ARIMA, ETS, and Prophet"
+author: "Raghav Aggarwal"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    code_folding: show
+    fig_width: 10
+    fig_height: 6
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.width = 10, fig.height = 6, fig.align = "center"
+)
+
+library(TSA)
+library(forecast)
+library(tseries)
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(prophet)
+```
+
+# Overview
+
+The original course project (Files 01 and 02) demonstrated the full Box-Jenkins workflow —
+identification, estimation, diagnostics, and forecasting — on two contrasting time series.
+However, those analyses fitted models on the **entire dataset** and forecast into the unknown future,
+making it impossible to evaluate how accurate the forecasts actually are.
+
+This extension addresses that gap directly:
+
+1. **Hold out the final 24 months** as a test set the models never see during fitting
+2. **Refit the original ARIMA/SARIMA** models on the training portion only
+3. **Benchmark against ETS and Prophet** — two widely-used alternatives
+4. **Compute accuracy metrics** (RMSE, MAE, MAPE) on the held-out period
+5. **Visualize** actuals vs. forecasts for each model
+
+This is the difference between "I can run the procedure" and "I can evaluate whether it works."
+
+---
+
+# Helper Function
+
+```{r helper}
+# Reusable accuracy calculator
+calc_metrics <- function(actual, predicted, model_name) {
+  errors <- actual - predicted
+  data.frame(
+    Model = model_name,
+    RMSE  = round(sqrt(mean(errors^2)), 2),
+    MAE   = round(mean(abs(errors)), 2),
+    MAPE  = round(mean(abs(errors / actual)) * 100, 2)
+  )
+}
+```
+
+---
+
+# Seasonal Dataset: Gym Membership Search Trends
+
+## Data Preparation
+
+```{r gym-data}
+# Load data (same pipeline as 01_seasonal_gym_membership.Rmd)
+raw_gym <- read.csv("../data/Gym_membership_20042025.csv",
+                    skip = 3, header = FALSE, stringsAsFactors = FALSE)
+colnames(raw_gym) <- c("Month", "Interest")
+raw_gym$Interest <- as.numeric(raw_gym$Interest)
+raw_gym$Date <- as.Date(paste0(raw_gym$Month, "-01"), format = "%Y-%m-%d")
+raw_gym <- raw_gym[!is.na(raw_gym$Interest), ]
+
+gym_ts <- ts(raw_gym$Interest,
+             start = c(year(min(raw_gym$Date)), month(min(raw_gym$Date))),
+             frequency = 12)
+
+cat("Full series: ", length(gym_ts), "observations\n")
+cat("Period: ", paste(start(gym_ts), collapse = "-"), "to",
+    paste(end(gym_ts), collapse = "-"), "\n")
+```
+
+## Train/Test Split
+
+We hold out the final 24 months as the test set. This gives the models enough training history
+(~18 years) while testing on a meaningful horizon that includes full seasonal cycles.
+
+```{r gym-split}
+h <- 24  # forecast horizon = test set size
+
+# Hold out final 24 months
+n_gym <- length(gym_ts)
+gym_train <- ts(gym_ts[1:(n_gym - h)],
+                start = start(gym_ts), frequency = 12)
+gym_test  <- ts(gym_ts[(n_gym - h + 1):n_gym],
+                start = c(end(gym_train)[1] + ifelse(end(gym_train)[2] == 12, 1, 0),
+                          ifelse(end(gym_train)[2] == 12, 1, end(gym_train)[2] + 1)),
+                frequency = 12)
+
+cat("Training set:", length(gym_train), "obs (",
+    paste(start(gym_train), collapse = "-"), "to",
+    paste(end(gym_train), collapse = "-"), ")\n")
+cat("Test set:    ", length(gym_test), "obs (",
+    paste(start(gym_test), collapse = "-"), "to",
+    paste(end(gym_test), collapse = "-"), ")\n")
+```
+
+## Model Fitting (Training Data Only)
+
+### SARIMA — Box-Jenkins (Our Original Model)
+
+We refit the same SARIMA(1,1,1)(0,1,1)[12] specification identified in the original analysis,
+but now using only the training data.
+
+```{r gym-sarima}
+gym_sarima <- Arima(gym_train,
+                    order = c(1, 1, 1),
+                    seasonal = list(order = c(0, 1, 1), period = 12))
+
+cat("SARIMA(1,1,1)(0,1,1)[12] fitted on training data\n")
+cat("AIC:", round(AIC(gym_sarima), 2), "\n")
+summary(gym_sarima)
+```
+
+### ETS — Exponential Smoothing (Benchmark 1)
+
+ETS (Error-Trend-Seasonal) is the main alternative family for seasonal time series.
+We let `ets()` automatically select the best specification.
+
+```{r gym-ets}
+gym_ets <- ets(gym_train)
+
+cat("ETS model selected:", gym_ets$method, "\n")
+cat("AIC:", round(AIC(gym_ets), 2), "\n")
+summary(gym_ets)
+```
+
+### Prophet (Benchmark 2)
+
+Prophet is Meta's forecasting tool designed for business time series with
+strong seasonality and trend changes. It handles structural breaks
+(like COVID) more gracefully than classical methods.
+
+```{r gym-prophet}
+# Prophet requires a dataframe with columns: ds (date) and y (value)
+gym_train_dates <- seq(
+  as.Date(paste0(start(gym_train)[1], "-",
+                 formatC(start(gym_train)[2], width = 2, flag = "0"), "-01")),
+  by = "month", length.out = length(gym_train)
+)
+
+gym_prophet_df <- data.frame(ds = gym_train_dates, y = as.numeric(gym_train))
+
+# Fit with multiplicative seasonality (appropriate for trending + seasonal data)
+gym_prophet_model <- suppressMessages(
+  prophet(gym_prophet_df,
+          yearly.seasonality = TRUE,
+          weekly.seasonality = FALSE,
+          daily.seasonality = FALSE,
+          seasonality.mode = "multiplicative")
+)
+
+gym_future <- make_future_dataframe(gym_prophet_model, periods = h, freq = "month")
+gym_prophet_fc <- predict(gym_prophet_model, gym_future)
+gym_prophet_pred <- tail(gym_prophet_fc$yhat, h)
+
+cat("Prophet model fitted successfully\n")
+```
+
+## Generate Forecasts & Compare
+
+```{r gym-forecasts}
+fc_sarima <- forecast(gym_sarima, h = h)
+fc_ets    <- forecast(gym_ets, h = h)
+
+# Build comparison table
+test_dates <- seq(
+  as.Date(paste0(start(gym_test)[1], "-",
+                 formatC(start(gym_test)[2], width = 2, flag = "0"), "-01")),
+  by = "month", length.out = h
+)
+
+gym_results <- data.frame(
+  Month   = format(test_dates, "%b %Y"),
+  Actual  = as.numeric(gym_test),
+  SARIMA  = round(as.numeric(fc_sarima$mean), 1),
+  ETS     = round(as.numeric(fc_ets$mean), 1),
+  Prophet = round(gym_prophet_pred, 1)
+)
+
+kable(gym_results, row.names = FALSE,
+      caption = "Gym Membership: Actual vs. Forecast Comparison")
+```
+
+## Accuracy Metrics
+
+```{r gym-accuracy}
+gym_accuracy <- bind_rows(
+  calc_metrics(as.numeric(gym_test), as.numeric(fc_sarima$mean),
+               "SARIMA(1,1,1)(0,1,1)[12]"),
+  calc_metrics(as.numeric(gym_test), as.numeric(fc_ets$mean),
+               paste0("ETS (", gym_ets$method, ")")),
+  calc_metrics(as.numeric(gym_test), gym_prophet_pred, "Prophet")
+) %>% arrange(RMSE)
+
+gym_accuracy$Rank <- 1:nrow(gym_accuracy)
+
+kable(gym_accuracy[, c("Rank", "Model", "RMSE", "MAE", "MAPE")],
+      row.names = FALSE,
+      caption = "Gym Membership: Forecast Accuracy on 24-Month Holdout")
+```
+
+```{r gym-interpretation}
+cat("Best model by RMSE:", gym_accuracy$Model[1], "\n\n")
+cat("RMSE tells us the typical magnitude of forecast errors in index points.\n")
+cat("MAPE expresses errors as a percentage of actual values —\n")
+cat("a MAPE under 10% is generally considered strong for this type of data.\n")
+```
+
+## Forecast vs. Actuals Plot
+
+```{r gym-plot, fig.height=7, fig.cap="Gym Membership: 24-Month Backtest Results"}
+par(mar = c(4, 4, 3, 1))
+
+# Show recent history + test period
+plot_start <- c(2018, 1)
+plot(window(gym_ts, start = plot_start), col = "grey60", lwd = 1,
+     main = "Gym Membership: Forecast vs. Actuals (24-Month Holdout)",
+     ylab = "Search Interest Index", xlab = "Year",
+     ylim = range(c(gym_ts, fc_sarima$mean, fc_ets$mean, gym_prophet_pred), na.rm = TRUE) * c(0.8, 1.1))
+
+# Shade test region
+abline(v = time(gym_test)[1], col = "grey40", lty = 3)
+
+# Actual test values (bold)
+lines(gym_test, col = "black", lwd = 2.5)
+
+# Model forecasts
+lines(ts(as.numeric(fc_sarima$mean), start = start(gym_test), frequency = 12),
+      col = "#E74C3C", lwd = 2)
+lines(ts(as.numeric(fc_ets$mean), start = start(gym_test), frequency = 12),
+      col = "#3498DB", lwd = 2, lty = 2)
+lines(ts(gym_prophet_pred, start = start(gym_test), frequency = 12),
+      col = "#2ECC71", lwd = 2, lty = 4)
+
+legend("topleft",
+       legend = c("Actual", "SARIMA", "ETS", "Prophet"),
+       col = c("black", "#E74C3C", "#3498DB", "#2ECC71"),
+       lwd = 2, lty = c(1, 1, 2, 4), bg = "white", cex = 0.85)
+
+text(time(gym_test)[1], par("usr")[4] * 0.95,
+     "← Train | Test →", cex = 0.8, pos = 4)
+```
+
+---
+
+# Non-Seasonal Dataset: ICE BofA High Yield OAS
+
+## Data Preparation
+
+```{r oas-data}
+raw_oas <- readr::read_csv("../data/ICE_Bofa_NonSeasonal_20042025.csv",
+                           show_col_types = FALSE)
+
+df_oas <- raw_oas %>%
+  rename(date = observation_date, oas = BAMLH0A0HYM2) %>%
+  mutate(date = as.Date(date), oas = as.numeric(oas)) %>%
+  arrange(date)
+
+# Aggregate to monthly (consistent with original analysis)
+monthly_oas <- df_oas %>%
+  mutate(month = floor_date(date, unit = "month")) %>%
+  group_by(month) %>%
+  summarise(oas = mean(oas, na.rm = TRUE), .groups = "drop") %>%
+  arrange(month)
+
+oas_ts <- ts(monthly_oas$oas,
+             start = c(year(min(monthly_oas$month)), month(min(monthly_oas$month))),
+             frequency = 12)
+
+cat("Full series:", length(oas_ts), "observations\n")
+cat("Period:", paste(start(oas_ts), collapse = "-"), "to",
+    paste(end(oas_ts), collapse = "-"), "\n")
+```
+
+## Train/Test Split
+
+```{r oas-split}
+n_oas <- length(oas_ts)
+oas_train <- ts(oas_ts[1:(n_oas - h)],
+                start = start(oas_ts), frequency = 12)
+oas_test  <- ts(oas_ts[(n_oas - h + 1):n_oas],
+                start = c(end(oas_train)[1] + ifelse(end(oas_train)[2] == 12, 1, 0),
+                          ifelse(end(oas_train)[2] == 12, 1, end(oas_train)[2] + 1)),
+                frequency = 12)
+
+cat("Training set:", length(oas_train), "obs\n")
+cat("Test set:    ", length(oas_test), "obs\n")
+```
+
+## Model Fitting (Training Data Only)
+
+### ARIMA with Box-Cox — Our Original Model
+
+```{r oas-arima}
+lambda_oas <- BoxCox.lambda(oas_train, method = "guerrero")
+cat("Box-Cox lambda (training data):", round(lambda_oas, 4), "\n")
+
+oas_arima <- Arima(oas_train, order = c(0, 1, 1), lambda = lambda_oas)
+cat("ARIMA(0,1,1) with Box-Cox fitted on training data\n")
+summary(oas_arima)
+```
+
+### ETS (Benchmark 1)
+
+```{r oas-ets}
+oas_ets <- ets(oas_train)
+cat("ETS model selected:", oas_ets$method, "\n")
+summary(oas_ets)
+```
+
+### Prophet (Benchmark 2)
+
+```{r oas-prophet}
+oas_train_dates <- seq(
+  as.Date(paste0(start(oas_train)[1], "-",
+                 formatC(start(oas_train)[2], width = 2, flag = "0"), "-01")),
+  by = "month", length.out = length(oas_train)
+)
+
+oas_prophet_df <- data.frame(ds = oas_train_dates, y = as.numeric(oas_train))
+
+oas_prophet_model <- suppressMessages(
+  prophet(oas_prophet_df,
+          yearly.seasonality = FALSE,
+          weekly.seasonality = FALSE,
+          daily.seasonality = FALSE,
+          changepoint.prior.scale = 0.1)
+)
+
+oas_future <- make_future_dataframe(oas_prophet_model, periods = h, freq = "month")
+oas_prophet_fc <- predict(oas_prophet_model, oas_future)
+oas_prophet_pred <- tail(oas_prophet_fc$yhat, h)
+
+cat("Prophet model fitted\n")
+```
+
+## Generate Forecasts & Compare
+
+```{r oas-forecasts}
+fc_oas_arima <- forecast(oas_arima, h = h)
+fc_oas_ets   <- forecast(oas_ets, h = h)
+
+oas_test_dates <- seq(
+  as.Date(paste0(start(oas_test)[1], "-",
+                 formatC(start(oas_test)[2], width = 2, flag = "0"), "-01")),
+  by = "month", length.out = length(oas_test)
+)
+
+oas_results <- data.frame(
+  Month   = format(oas_test_dates, "%b %Y"),
+  Actual  = round(as.numeric(oas_test), 3),
+  ARIMA   = round(as.numeric(fc_oas_arima$mean), 3),
+  ETS     = round(as.numeric(fc_oas_ets$mean), 3),
+  Prophet = round(oas_prophet_pred[1:length(oas_test)], 3)
+)
+
+kable(oas_results, row.names = FALSE,
+      caption = "OAS Spread: Actual vs. Forecast Comparison (percentage points)")
+```
+
+## Accuracy Metrics
+
+```{r oas-accuracy}
+oas_accuracy <- bind_rows(
+  calc_metrics(as.numeric(oas_test), as.numeric(fc_oas_arima$mean),
+               "ARIMA(0,1,1) + Box-Cox"),
+  calc_metrics(as.numeric(oas_test), as.numeric(fc_oas_ets$mean),
+               paste0("ETS (", oas_ets$method, ")")),
+  calc_metrics(as.numeric(oas_test), oas_prophet_pred[1:length(oas_test)],
+               "Prophet")
+) %>% arrange(RMSE)
+
+oas_accuracy$Rank <- 1:nrow(oas_accuracy)
+
+kable(oas_accuracy[, c("Rank", "Model", "RMSE", "MAE", "MAPE")],
+      row.names = FALSE,
+      caption = "OAS Spread: Forecast Accuracy on 24-Month Holdout")
+```
+
+```{r oas-interpretation}
+cat("Best model by RMSE:", oas_accuracy$Model[1], "\n\n")
+cat("For credit spreads, MAPE is especially informative because a 0.5pp\n")
+cat("forecast error means very different things at 3% vs 10% spread levels.\n\n")
+cat("Financial time series are inherently harder to forecast than seasonal\n")
+cat("behavioral data. Higher MAPEs here are expected — they reflect\n")
+cat("genuine market uncertainty, not model failure.\n")
+```
+
+## Forecast vs. Actuals Plot
+
+```{r oas-plot, fig.height=7, fig.cap="OAS Spread: 24-Month Backtest Results"}
+par(mar = c(4, 4, 3, 1))
+
+plot(window(oas_ts, start = c(2018, 1)), col = "grey60", lwd = 1,
+     main = "OAS Spread: Forecast vs. Actuals (24-Month Holdout)",
+     ylab = "OAS (percentage points)", xlab = "Year",
+     ylim = range(c(window(oas_ts, start = c(2018, 1)),
+                    fc_oas_arima$mean, fc_oas_ets$mean,
+                    oas_prophet_pred), na.rm = TRUE) * c(0.8, 1.2))
+
+abline(v = time(oas_test)[1], col = "grey40", lty = 3)
+
+lines(oas_test, col = "black", lwd = 2.5)
+
+lines(ts(as.numeric(fc_oas_arima$mean), start = start(oas_test), frequency = 12),
+      col = "#E74C3C", lwd = 2)
+lines(ts(as.numeric(fc_oas_ets$mean), start = start(oas_test), frequency = 12),
+      col = "#3498DB", lwd = 2, lty = 2)
+lines(ts(oas_prophet_pred[1:length(oas_test)], start = start(oas_test), frequency = 12),
+      col = "#2ECC71", lwd = 2, lty = 4)
+
+legend("topleft",
+       legend = c("Actual", "ARIMA+BoxCox", "ETS", "Prophet"),
+       col = c("black", "#E74C3C", "#3498DB", "#2ECC71"),
+       lwd = 2, lty = c(1, 1, 2, 4), bg = "white", cex = 0.85)
+
+text(time(oas_test)[1], par("usr")[4] * 0.95,
+     "← Train | Test →", cex = 0.8, pos = 4)
+```
+
+---
+
+# Cross-Dataset Summary
+
+```{r final-summary}
+cat("=================================================================\n")
+cat("              BACKTEST RESULTS SUMMARY                           \n")
+cat("=================================================================\n\n")
+
+cat("SEASONAL (Gym Membership):\n")
+for (i in 1:nrow(gym_accuracy)) {
+  cat(sprintf("  %d. %-35s  RMSE=%-7s MAE=%-7s MAPE=%-6s\n",
+              gym_accuracy$Rank[i], gym_accuracy$Model[i],
+              gym_accuracy$RMSE[i], gym_accuracy$MAE[i],
+              paste0(gym_accuracy$MAPE[i], "%")))
+}
+
+cat("\nNON-SEASONAL (OAS Credit Spread):\n")
+for (i in 1:nrow(oas_accuracy)) {
+  cat(sprintf("  %d. %-35s  RMSE=%-7s MAE=%-7s MAPE=%-6s\n",
+              oas_accuracy$Rank[i], oas_accuracy$Model[i],
+              oas_accuracy$RMSE[i], oas_accuracy$MAE[i],
+              paste0(oas_accuracy$MAPE[i], "%")))
+}
+
+cat("\nKEY TAKEAWAYS:\n\n")
+
+cat("1. For seasonal behavioral data, the strong recurring pattern gives\n")
+cat("   all models a structural advantage. The question is which captures\n")
+cat("   trend + seasonal amplitude most accurately.\n\n")
+
+cat("2. For non-seasonal financial data, forecasting is fundamentally harder\n")
+cat("   because credit spreads are driven by unpredictable macro shocks.\n")
+cat("   The value lies less in point accuracy and more in providing\n")
+cat("   calibrated uncertainty (prediction intervals).\n\n")
+
+cat("3. No single model dominates across both domains — this is precisely\n")
+cat("   why benchmarking matters.\n")
+```
+
+---
+
+# Appendix: Session Information
+
+```{r session-info}
+sessionInfo()
+```
